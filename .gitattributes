@@ -1,0 +1,8 @@
+* text=auto
+
+# cmd and the game's INI reader expect Windows line endings.
+*.bat  text eol=crlf
+*.ini  text eol=crlf
+*.lang text eol=crlf
+
+*.png binary

@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in this mod doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this! The details below help to find the problem quickly.
+
+  - type: input
+    id: manager
+    attributes:
+      label: SCC Mod Manager version
+      description: The version SCC Mod Manager shows.
+      placeholder: v1.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game version / build
+      description: Where your copy of the game is from (Steam, Ubisoft Connect, disc...) and its version, if you know it.
+      placeholder: Steam
+    validations:
+      required: true
+
+  - type: input
+    id: mod
+    attributes:
+      label: Mod version
+      description: The release of this mod you have installed.
+      placeholder: v1.0.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        If there is one, paste the mod's log here. It is in the game folder under
+        `src\system\scripts\.log\` (for this mod: `SCCHello.log`).
+      render: text
+    validations:
+      required: false

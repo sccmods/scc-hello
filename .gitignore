@@ -1,0 +1,15 @@
+# Build output
+out/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.asi
+*.exe
+
+# Editors and tools
+.vs/
+.vscode/
+*.user
+__pycache__/
