@@ -1,165 +1,133 @@
-// SCCHello: the example mod for SCC Mod Manager.
+// SCCHello.cpp - the example mod: a greeting in the game's window title.
 //
-// Adds a greeting to the title of the game's main window: "<title> - <greeting>". It does not
-// touch the game itself (no hooks, no patched memory), so it works with every build of the game.
+// This file is "your mod": replace it with your own. The template's reusable part (modkit.h and
+// modkit.cpp) loads it, calls the two functions at the bottom of this file, and gives it the INI,
+// the log, keys and the co-op state.
 //
-// How it is put together:
-//   DllMain           only notes where the .asi lives and starts the worker thread. Never wait,
-//                     load libraries or read files in DllMain: the loader lock is held there.
-//   Worker            reads SCCHello.ini, waits for the game's main window and keeps its title
-//                     right, also when the window is re-created or the game sets its own title.
-//   ConvictionReload  exported for SCC Mod Manager, which calls it after SCCHello.ini changed
-//                     while the game runs. It re-reads the INI and wakes the worker. Only the
-//                     worker talks to the window, so a reload never blocks the thread calling it.
-//
-// SCCHello.ini is read with GetPrivateProfileStringW. A file without a BOM is read in the ANSI
-// code page; SCC Mod Manager writes values in Latin-1, which matches it on Western systems.
+// SCCHello doesn't touch the game itself (no hooks, no patched memory), so it works with every
+// build of the game. It changes the title of the game's main window by sending it messages:
+//   mod::ReadSettings  reads SCCHello.ini into a Settings value: at start, and again from
+//                      ConvictionReload each time the INI is saved while the game runs.
+//   mod::Update        runs on the kit's worker thread: watches the keys, moves on to the next
+//                      greeting (CHANGE EVERY) and keeps the window's title right, also when the
+//                      game re-creates its window or sets a title of its own.
+// Only the worker talks to the window, so a reload never waits for it.
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
-#include <stdarg.h>
-
-#if __has_include("version.h")
-#include "version.h"  // written by build.bat from the VERSION file
-#endif
-#ifndef MOD_VERSION
-#define MOD_VERSION L"dev"
-#endif
-
-#define STEM L"SCCHello"  // file names: SCCHello.asi, SCCHello.ini, .log\SCCHello.log
+#include "modkit.h"
 
 namespace {
 
-const wchar_t kSection[] = L"Hello";
-const wchar_t kDefaultGreeting[] = L"Hello from scc-hello";
-constexpr int kTitleMax = 512;       // characters of a window title we read or write
-constexpr int kGreetingMax = 256;    // SCC Mod Manager allows 255 characters per value
-constexpr DWORD kCheckMs = 1000;     // how often the worker looks at the window
-constexpr DWORD kSearchMs = 250;     // ...and looks for it while there is none yet
-constexpr UINT kAnswerMs = 1000;     // longest wait for the window to answer a message
-constexpr int kDelayMax = 60;        // Delay is clamped to 0..60 seconds
-constexpr int kMaxSetsInARow = 5;    // then the window won't keep our title: leave it alone
+constexpr int kTitleMax = 512;    // characters of a window title we read or write
+constexpr int kListMax = 16;      // lines of [Greetings] that are used
+constexpr int kDelayMax = 60;     // [Hello] Delay, seconds
+constexpr int kEveryMax = 3600;   // [List] Every, seconds
+constexpr DWORD kCheckMs = 1000;  // how often the title is checked
+constexpr DWORD kIdleMs = 250;    // how often Update runs without keys to watch
+constexpr DWORD kKeyMs = 20;      // ...and with keys to watch
+constexpr UINT kAnswerMs = 1000;  // longest wait for the window to answer a message
+constexpr int kMaxUndone = 5;     // the window undid our title this often in a row: leave it be
+
+// ---------------------------------------------------------------------------------------------
+// The settings: one member per key of SCCHello.ini
+
+const char* const kPositions[] = {"End", "Start"};  // [Hello] Position, a choice
 
 struct Settings {
-    bool enabled;
-    bool before;  // Position=Start: "<greeting> - <title>"
-    bool log;
-    wchar_t greeting[kGreetingMax];
+    // [Hello]
+    bool enabled;                     // Enabled (master)
+    wchar_t greeting[kit::kTextMax];  // Greeting
+    bool before;                      // Position=Start
+    bool log;                         // Log (hide)
+    // [List]
+    wchar_t pick[kit::kNameMax];      // Greeting: Own, or the name of a line of [Greetings]
+    int every;                        // Every: seconds, 0 = never (solo)
+    bool sound;                       // Sound (local)
+    // [Keys], a solo section
+    bool keys;                        // Enabled
+    int next;                         // Next: virtual-key code, 0 = none
+    int toggle;                       // Toggle
+    // [Greetings], a hidden table
+    int rows;
+    kit::Row table[kListMax];
 };
 
-wchar_t g_dir[MAX_PATH];       // folder of the .asi (the game's scripts folder)
-wchar_t g_ini[MAX_PATH];       // <g_dir>\SCCHello.ini
-HANDLE g_wake;                 // auto-reset event: ConvictionReload -> worker
+kit::Shared<Settings> g_settings;
+int g_delay;  // [Hello] Delay. Marked `restart`: read at start only.
 
-SRWLOCK g_settingsLock = SRWLOCK_INIT;
-Settings g_settings;
+// ---------------------------------------------------------------------------------------------
+// The greeting list: your own greeting (when there is one), then the lines of [Greetings]
 
-SRWLOCK g_logLock = SRWLOCK_INIT;
-HANDLE g_logFile = INVALID_HANDLE_VALUE;
-volatile LONG g_logOn;
+int ListSize(const Settings& s) { return (s.greeting[0] ? 1 : 0) + s.rows; }
 
-// Worker-only text. Kept out of the stack on purpose: a message that timed out may still be
-// answered later, and its buffer must still be ours when that happens.
+const wchar_t* ListItem(const Settings& s, int i) {
+    if (s.greeting[0]) {
+        if (i == 0) return s.greeting;
+        --i;
+    }
+    return s.table[i].value;
+}
+
+// Where [List] Greeting points in the list: -1 for an empty own greeting (no greeting).
+int Picked(const Settings& s) {
+    for (int i = 0; i < s.rows; ++i) {
+        if (lstrcmpiW(s.pick, s.table[i].name) == 0) return (s.greeting[0] ? 1 : 0) + i;
+    }
+    return s.greeting[0] ? 0 : -1;  // Own (or a name the table doesn't have)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The worker's state (only mod::Update and what it calls touch it)
+
+Settings g_s;              // the settings in use
+bool g_coop;               // kit::InCoopSession() when last looked at
+int g_step;                // NEXT GREETING and CHANGE EVERY: how far past the picked greeting
+bool g_hidden;             // SHOW / HIDE
+DWORD g_changedAt;         // when the greeting last changed (for CHANGE EVERY)
+kit::Key g_nextKey, g_toggleKey;
+
+HWND g_window;             // the game's main window, once found
+bool g_known;              // g_original holds this window's own title
+bool g_firstWindow = true; // Delay only applies to the first window
+bool g_waiting;            // Delay: not yet
+DWORD g_waitUntil;
+DWORD g_checkedAt;
+int g_undone;              // checks in a row that found our title replaced
+
+// Kept out of the stack on purpose: a message that timed out may still be answered later, and
+// its buffer must still be ours when that happens.
 wchar_t g_original[kTitleMax];  // the game's own title
 wchar_t g_written[kTitleMax];   // the title as we last left it
 wchar_t g_sent[kTitleMax];      // a title we sent that the window didn't confirm in time
 wchar_t g_current[kTitleMax];
 wchar_t g_wanted[kTitleMax];
-int g_setsInARow;               // checks in a row that had to set the title again
+
+// The greeting to show now ("" for none).
+const wchar_t* Greeting() {
+    if (!g_s.enabled || g_hidden) return L"";
+    int n = ListSize(g_s);
+    int i = Picked(g_s);
+    if (n == 0 || (i < 0 && g_step == 0)) return L"";
+    return ListItem(g_s, (i + g_step) % n);
+}
+
+// NEXT GREETING, or CHANGE EVERY.
+void NextGreeting(DWORD now, const wchar_t* why) {
+    int n = ListSize(g_s);
+    if (n > 0) g_step = g_step % n + 1;  // 1..n: round the list, never back to "none"
+    g_hidden = false;
+    g_changedAt = now;
+    if (g_s.sound) MessageBeep(MB_OK);
+    kit::Log(L"%s: \"%s\"", why, Greeting());
+}
 
 // ---------------------------------------------------------------------------------------------
-// Small helpers (no CRT string functions needed)
+// The window
 
-// Appends src to dst (capacity cap characters, always terminated).
 void Append(wchar_t* dst, int cap, const wchar_t* src) {
     int n = lstrlenW(dst);
     while (*src && n < cap - 1) dst[n++] = *src++;
     dst[n] = L'\0';
 }
-
-// Builds "<folder of the .asi>\<name>".
-bool BesideAsi(wchar_t* out, int cap, const wchar_t* name) {
-    out[0] = L'\0';
-    Append(out, cap, g_dir);
-    Append(out, cap, L"\\");
-    Append(out, cap, name);
-    return lstrlenW(out) == lstrlenW(g_dir) + 1 + lstrlenW(name);  // false if cut short
-}
-
-// ---------------------------------------------------------------------------------------------
-// Log: scripts\.log\SCCHello.log, started fresh each time the game starts. UTF-8.
-
-void Log(const wchar_t* format, ...) {
-    if (!g_logOn) return;
-    wchar_t text[1100];  // wvsprintfW writes at most 1024 characters
-    va_list args;
-    va_start(args, format);
-    wvsprintfW(text, format, args);
-    va_end(args);
-
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    wchar_t line[1200];
-    wsprintfW(line, L"%02u:%02u:%02u.%03u ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    Append(line, ARRAYSIZE(line), text);
-    Append(line, ARRAYSIZE(line), L"\r\n");
-
-    char utf8[3600];
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
-    if (bytes <= 1) return;
-
-    AcquireSRWLockExclusive(&g_logLock);
-    if (g_logFile == INVALID_HANDLE_VALUE) {
-        wchar_t path[MAX_PATH];
-        if (BesideAsi(path, MAX_PATH, L".log")) {
-            CreateDirectoryW(path, nullptr);  // fails harmlessly if it exists
-            Append(path, MAX_PATH, L"\\" STEM L".log");
-            g_logFile = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        }
-    }
-    if (g_logFile != INVALID_HANDLE_VALUE) {
-        DWORD written;
-        WriteFile(g_logFile, utf8, static_cast<DWORD>(bytes - 1), &written, nullptr);
-    }
-    ReleaseSRWLockExclusive(&g_logLock);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Settings
-
-Settings ReadSettings() {
-    Settings s;
-    s.enabled = GetPrivateProfileIntW(kSection, L"Enabled", 1, g_ini) != 0;
-    GetPrivateProfileStringW(kSection, L"Greeting", kDefaultGreeting, s.greeting, kGreetingMax, g_ini);
-    wchar_t position[16];
-    GetPrivateProfileStringW(kSection, L"Position", L"End", position, ARRAYSIZE(position), g_ini);
-    s.before = lstrcmpiW(position, L"Start") == 0;
-    s.log = GetPrivateProfileIntW(kSection, L"Log", 1, g_ini) != 0;
-    return s;
-}
-
-// Reads SCCHello.ini into g_settings. `why` only goes to the log.
-void LoadSettings(const wchar_t* why) {
-    Settings s = ReadSettings();
-    AcquireSRWLockExclusive(&g_settingsLock);
-    g_settings = s;
-    ReleaseSRWLockExclusive(&g_settingsLock);
-    InterlockedExchange(&g_logOn, s.log ? 1 : 0);
-    Log(L"%s %s, settings (%s): Enabled=%d Greeting=\"%s\" Position=%s", STEM, MOD_VERSION, why,
-        s.enabled ? 1 : 0, s.greeting, s.before ? L"Start" : L"End");
-}
-
-Settings CurrentSettings() {
-    AcquireSRWLockShared(&g_settingsLock);
-    Settings s = g_settings;
-    ReleaseSRWLockShared(&g_settingsLock);
-    return s;
-}
-
-// ---------------------------------------------------------------------------------------------
-// The window
 
 // The process's main window: a visible top-level window of this process with no owner.
 BOOL CALLBACK FindMainWindow(HWND hwnd, LPARAM found) {
@@ -200,123 +168,180 @@ bool SetTitle(HWND hwnd, const wchar_t* text) {
 }
 
 // The title the window should have now.
-void Compose(const Settings& s, const wchar_t* original, wchar_t* out) {
+void Compose(const wchar_t* original, wchar_t* out) {
+    const wchar_t* greeting = Greeting();
     out[0] = L'\0';
-    if (!s.enabled || !s.greeting[0]) {
+    if (!greeting[0]) {
         Append(out, kTitleMax, original);
     } else if (!original[0]) {
-        Append(out, kTitleMax, s.greeting);
-    } else if (s.before) {
-        Append(out, kTitleMax, s.greeting);
+        Append(out, kTitleMax, greeting);
+    } else if (g_s.before) {
+        Append(out, kTitleMax, greeting);
         Append(out, kTitleMax, L" - ");
         Append(out, kTitleMax, original);
     } else {
         Append(out, kTitleMax, original);
         Append(out, kTitleMax, L" - ");
-        Append(out, kTitleMax, s.greeting);
+        Append(out, kTitleMax, greeting);
     }
 }
 
-// Brings the window's title in line with the settings. `known`: g_original holds this window's
-// own title; false for a window we haven't seen yet.
-void Apply(HWND hwnd, bool& known) {
-    if (g_setsInARow >= kMaxSetsInARow) return;  // paused until a reload or a new window
-    if (!GetTitle(hwnd, g_current)) return;      // busy: try again next time
-    bool ours = known && (lstrcmpW(g_current, g_written) == 0 || (g_sent[0] && lstrcmpW(g_current, g_sent) == 0));
+// Brings the window's title in line with the settings.
+void Apply() {
+    if (g_undone >= kMaxUndone) return;           // paused until a reload or a new window
+    if (!GetTitle(g_window, g_current)) return;   // busy: try again next time
+    bool ours = g_known && (lstrcmpW(g_current, g_written) == 0 || (g_sent[0] && lstrcmpW(g_current, g_sent) == 0));
     g_sent[0] = L'\0';
-    if (!ours) {
-        // A new window, or the game set a title of its own: that is the title to build on.
+    if (ours) {
+        g_undone = 0;
+    } else {
+        // A new window, or a title the game set itself: that is the title to build on. A window
+        // that cuts titles short or keeps its own would undo ours every time: give up after a few.
+        if (g_known && ++g_undone == kMaxUndone) {
+            kit::Log(L"The window keeps replacing its title; leaving it alone until the settings change.");
+            return;
+        }
         lstrcpynW(g_original, g_current, kTitleMax);
-        known = true;
-        Log(L"Window title of the game: \"%s\"", g_original);
+        g_known = true;
+        kit::Log(L"Window title of the game: \"%s\"", g_original);
     }
-    Compose(CurrentSettings(), g_original, g_wanted);
+    Compose(g_original, g_wanted);
     if (lstrcmpW(g_current, g_wanted) == 0) {
         lstrcpynW(g_written, g_current, kTitleMax);
-        g_setsInARow = 0;
         return;
     }
-    if (!SetTitle(hwnd, g_wanted)) {
+    if (!SetTitle(g_window, g_wanted)) {
         // Busy: try again next time. The window may still take this title once it catches up;
         // then it is ours, not one the game set (don't add the greeting to it a second time).
         lstrcpynW(g_sent, g_wanted, kTitleMax);
-        Log(L"The window is busy; sent \"%s\" without an answer.", g_wanted);
+        kit::Log(L"The window is busy; sent \"%s\" without an answer.", g_wanted);
         return;
     }
     lstrcpynW(g_written, g_wanted, kTitleMax);
-    Log(L"Window title set to \"%s\"", g_wanted);
-    // Normally the next check finds our title in place. A window that cuts titles short or keeps
-    // its own would have us set it every second: stop after a few tries.
-    if (++g_setsInARow == kMaxSetsInARow) {
-        Log(L"The window keeps changing its title back; leaving it alone until the settings change.");
-    }
-}
-
-DWORD WINAPI Worker(void*) {
-    LoadSettings(L"start");
-    // Delay is only read here, at start (it is marked `restart` in the INI).
-    int delay = static_cast<int>(GetPrivateProfileIntW(kSection, L"Delay", 0, g_ini));
-    if (delay < 0) delay = 0;
-    if (delay > kDelayMax) delay = kDelayMax;
-
-    HWND window = nullptr;
-    bool known = false;
-    bool first = true;
-    for (;;) {
-        if (window && !IsWindow(window)) {
-            Log(L"The window closed; looking for the next one.");
-            window = nullptr;
-        }
-        if (!window) {
-            window = MainWindow();
-            known = false;
-            g_setsInARow = 0;
-            if (window && first) {
-                first = false;
-                if (delay > 0) {
-                    Log(L"Window found; waiting %d s (Delay).", delay);
-                    Sleep(static_cast<DWORD>(delay) * 1000);
-                }
-            }
-        }
-        if (window) Apply(window, known);
-        // Woken by ConvictionReload: new settings, so try again even if we had given up.
-        if (WaitForSingleObject(g_wake, window ? kCheckMs : kSearchMs) == WAIT_OBJECT_0) g_setsInARow = 0;
-    }
+    kit::Log(L"Window title set to \"%s\"", g_wanted);
 }
 
 }  // namespace
 
-// SCC Mod Manager calls this (by name, from the export table) after SCCHello.ini changed while
-// the game runs. Every setting not marked `restart` in the INI must take effect from here.
-// Returns 1: the new settings are in use (the title follows within a moment).
-extern "C" __declspec(dllexport) int __cdecl ConvictionReload() {
-    if (!g_wake) return 1;  // idle (see DllMain): nothing to apply
-    LoadSettings(L"reload");
-    SetEvent(g_wake);
-    return 1;
+// =============================================================================================
+// The two functions the kit calls (see modkit.h)
+// =============================================================================================
+
+void mod::ReadSettings(bool atStart) {
+    static Settings s;  // a few KB: kept off the stack of the thread calling ConvictionReload
+
+    s.log = kit::ReadSwitch("Hello", "Log", true);
+    kit::SetLogging(s.log);  // first, so the rest can be logged
+    s.enabled = kit::ReadSwitch("Hello", "Enabled", true);
+    kit::ReadText("Hello", "Greeting", "Hello from scc-hello", s.greeting, kit::kTextMax);
+    s.before = kit::ReadChoice("Hello", "Position", kPositions, 2, 0) == 1;
+
+    kit::ReadText("List", "Greeting", "Own", s.pick, kit::kNameMax);
+    s.every = kit::ReadInt("List", "Every", 0, 0, kEveryMax);
+    s.sound = kit::ReadSwitch("List", "Sound", false);
+
+    s.keys = kit::ReadSwitch("Keys", "Enabled", true);
+    s.next = kit::ReadKey("Keys", "Next", "F7");
+    s.toggle = kit::ReadKey("Keys", "Toggle", "None");
+
+    s.rows = kit::ReadTable("Greetings", s.table, kListMax);
+
+    // A `restart` key: read it at start only. Reading it again here only serves the log.
+    int delay = kit::ReadInt("Hello", "Delay", 0, 0, kDelayMax);
+    if (atStart) {
+        g_delay = delay;
+    } else if (delay != g_delay) {
+        kit::Log(L"Delay=%d applies from the next start (marked restart); still %d now.", delay, g_delay);
+    }
+
+    kit::Log(L"Settings (%s): Enabled=%d Greeting=\"%s\" Position=%hs Delay=%d", atStart ? L"start" : L"reload",
+             s.enabled ? 1 : 0, s.greeting, kPositions[s.before ? 1 : 0], g_delay);
+    kit::Log(L"  List: Greeting=%s Every=%d Sound=%d; Keys: Enabled=%d Next=0x%02X Toggle=0x%02X; %d greetings",
+             s.pick, s.every, s.sound ? 1 : 0, s.keys ? 1 : 0, s.next, s.toggle, s.rows);
+    bool found = lstrcmpiW(s.pick, L"Own") == 0;
+    for (int i = 0; i < s.rows && !found; ++i) found = lstrcmpiW(s.pick, s.table[i].name) == 0;
+    if (!found) kit::Log(L"  [List] Greeting=%s is not a line of [Greetings]; using your own greeting.", s.pick);
+
+    g_settings.Set(s);
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
-    if (reason != DLL_PROCESS_ATTACH) return TRUE;
-    DisableThreadLibraryCalls(module);
-    // The worker never ends, so this module must never be unloaded under it: pin it.
-    HMODULE self;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<LPCWSTR>(&DllMain), &self);
+DWORD mod::Update(bool reloaded) {
+    DWORD now = GetTickCount();
+    bool check = false;  // look at the title now, not just every kCheckMs
 
-    DWORD n = GetModuleFileNameW(module, g_dir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return TRUE;  // path too long: stay idle
-    for (DWORD i = n; i > 0; --i) {
-        if (g_dir[i - 1] == L'\\' || g_dir[i - 1] == L'/') {
-            g_dir[i - 1] = L'\0';
-            break;
+    if (reloaded) {
+        // New settings: start again from the greeting they pick, shown.
+        g_s = g_settings.Get();
+        g_step = 0;
+        g_hidden = false;
+        g_changedAt = now;
+        g_undone = 0;
+        check = true;
+    }
+
+    // Everything solo (CHANGE EVERY and the whole [Keys] section) does nothing in co-op, and what
+    // it changed is undone when a session begins.
+    bool coop = kit::InCoopSession();
+    if (coop != g_coop) {
+        g_coop = coop;
+        if (coop) {
+            g_step = 0;
+            g_hidden = false;
+        }
+        g_changedAt = now;
+        check = true;
+    }
+
+    // [Keys]: 0 tells kit::Key the key does nothing now.
+    bool keys = g_s.enabled && g_s.keys && !coop;
+    bool front = kit::GameInFront();
+    if (g_nextKey.Pressed(keys ? g_s.next : 0, front)) {
+        NextGreeting(now, L"NEXT GREETING");
+        check = true;
+    }
+    if (g_toggleKey.Pressed(keys ? g_s.toggle : 0, front)) {
+        g_hidden = !g_hidden;
+        g_changedAt = now;
+        if (g_s.sound) MessageBeep(MB_OK);
+        kit::Log(L"SHOW / HIDE: the greeting is %s", g_hidden ? L"hidden" : L"shown");
+        check = true;
+    }
+
+    // [List] Every.
+    if (g_s.enabled && g_s.every > 0 && !coop && !g_hidden && ListSize(g_s) > 1 &&
+        now - g_changedAt >= static_cast<DWORD>(g_s.every) * 1000) {
+        NextGreeting(now, L"CHANGE EVERY");
+        check = true;
+    }
+
+    // The window.
+    if (g_window && !IsWindow(g_window)) {
+        kit::Log(L"The window closed; looking for the next one.");
+        g_window = nullptr;
+    }
+    if (!g_window) {
+        g_window = MainWindow();
+        if (!g_window) return kIdleMs;
+        g_known = false;
+        g_undone = 0;
+        check = true;
+        if (g_firstWindow) {
+            g_firstWindow = false;
+            if (g_delay > 0) {
+                kit::Log(L"Window found; waiting %d s (Delay).", g_delay);
+                g_waiting = true;
+                g_waitUntil = now + static_cast<DWORD>(g_delay) * 1000;
+            }
         }
     }
-    if (!BesideAsi(g_ini, MAX_PATH, STEM L".ini")) return TRUE;
-
-    g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_wake) return TRUE;
-    if (HANDLE thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr)) CloseHandle(thread);
-    return TRUE;
+    if (g_waiting) {
+        if (static_cast<LONG>(now - g_waitUntil) < 0) return kIdleMs;
+        g_waiting = false;
+        check = true;
+    }
+    if (check || now - g_checkedAt >= kCheckMs) {
+        g_checkedAt = now;
+        Apply();
+    }
+    return keys && (g_s.next || g_s.toggle) ? kKeyMs : kIdleMs;
 }

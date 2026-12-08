@@ -1,9 +1,10 @@
 @echo off
-rem Builds the mod and everything a release needs.
+rem Builds the mod and everything a release needs. <stem> is the mod's name: the name of the INI
+rem beside this file that has a ;@mod line (SCCHello.ini, so SCCHello).
 rem
-rem   out\SCCHello.asi, .ini, .lang   what goes into the game's src\system\scripts\ folder
-rem   out\release\SCCHello.zip        those three files at the zip root (the release asset)
-rem   out\release\mods.json           the mod list SCC Mod Manager reads from a release
+rem   out\<stem>.asi, .ini, .lang    what goes into the game's src\system\scripts\ folder
+rem   out\release\<stem>.zip         those three files at the zip root (the release asset)
+rem   out\release\mods.json          the mod list SCC Mod Manager reads from a release
 rem
 rem Needs Visual Studio 2022 (or its Build Tools) with the C++ x86/x64 tools, and Python 3.
 rem The BLAKE3 hash in mods.json needs "python -m pip install blake3"; without it the hash is left
@@ -12,8 +13,7 @@ rem Exits non-zero on the first failure.
 
 setlocal EnableExtensions
 
-rem ---- Change these two for your own mod ---------------------------------------------------------
-set "STEM=SCCHello"
+rem ---- Change this for your own mod --------------------------------------------------------------
 set "REPO=sccmods/scc-hello"
 rem ------------------------------------------------------------------------------------------------
 
@@ -27,6 +27,7 @@ set "OBJ=%OUT%\obj"
 set "REL=%OUT%\release"
 pushd "%ROOT%" || exit /b 1
 
+call "%ROOT%\tools\stem.bat" "%ROOT%" || goto :fail
 call "%ROOT%\tools\vsenv.bat" || goto :fail
 where python.exe >nul 2>nul || goto :no_python
 
